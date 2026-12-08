@@ -136,10 +136,12 @@ if ! pgrep -f "$BIN --qnum=200" >/dev/null 2>&1; then
       --filter-tcp=443 --hostlist="$LIST_API" \
       --dpi-desync=fake,multidisorder --dpi-desync-split-pos=host+3 \
       --dpi-desync-fake-tls=@"$FAKE" --dpi-desync-ttl=5 \
+      --dpi-desync-fooling=badseq,md5sig \
       --new \
       --filter-tcp=443 --hostlist="$LIST" \
       --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld \
       --dpi-desync-fake-tls=@"$FAKE" --dpi-desync-ttl=5 \
+      --dpi-desync-fooling=badseq,md5sig \
       --daemon --pidfile="$PID" >/dev/null 2>&1
 fi
 
@@ -290,13 +292,17 @@ echo 0 > /sys/kernel/debug/ecm/front_end_ipv4_stop 2>/dev/null
 Поэтому **два профиля** через `--new`. Профиль для `*.googleapis.com` идёт **первым**, иначе `midsld` перехватит;
 `googleapis.com` не должен оставаться в общем hostlist. Hostlist-записи — домены/поддомены, не IP.
 
-**Fake + TTL + порядок.** `fake` шлёт поддельный (разрешённый SNI) ClientHello `tls_google.bin`; `multidisorder`
-шлёт реальный ClientHello кусками вне порядка. Fake-пакет должен **дойти до DPI, но затухнуть до сервера** —
-именно поэтому `--dpi-desync-ttl`. Топология ~6 хопов; рабочий диапазон TTL fake ≈ 4–6; выбран `ttl=5`.
-На другой сети сканировать TTL 3–8 или добавлять `--dpi-desync-fooling=md5sig,badseq`.
+**Fake + TTL + fooling + порядок.** `fake` шлёт поддельный (разрешённый SNI) ClientHello `tls_google.bin`;
+`multidisorder` шлёт реальный ClientHello кусками вне порядка. Fake-пакет должен **дойти до DPI, но затухнуть до
+сервера** — именно поэтому `--dpi-desync-ttl`. Топология ~6 хопов; рабочий диапазон TTL fake ≈ 4–6; выбран `ttl=5`.
+**Важно (обнаружено позже):** после нескольких часов стабильной работы DPI «научился» отслеживать TCP-сессии,
+и один только `fake,multidisorder` перестал пробивать (0/4 на всех доменах). Решение —
+`--dpi-desync-fooling=badseq,md5sig`: подмена sequence-номера (badseq) + подпись MD5 SYN (md5sig) ломают
+state-таблицу DPI, и соединение снова проходит стабильно (4/4). `ts` добавлять не обязательно.
+Итоговая связка: `fake,multidisorder` + `split-pos=1,midsld`/`host+3` + `fake-tls` + `ttl=5` +
+`fooling=badseq,md5sig`. На другой сети, если fooling не помог, сканировать TTL 3–8.
 Порядок в логе `sending fake[1] → sending original ttl… → packet: id=… drop` — **норма**: оригинал переотправляется
-raw-сокетом, копия из очереди дропается. `split-pos=1,midsld` + `fake,multidisorder` + `fake-tls` + `ttl=5`
-(плюс второй профиль `host+3`) — рабочий итог; `discovered hostname` / `sending …` в `--debug=1`
+raw-сокетом, копия из очереди дропается; `discovered hostname` / `sending …` в `--debug=1`
 подтверждают, что SNI виден и режется.
 
 **Домены.** ТВ: `www.youtube.com`, `youtube.com`, `youtu.be`, `googlevideo.com`, `i.ytimg.com`, `yt3.ggpht.com`,
@@ -337,10 +343,12 @@ sleep 2
   --filter-tcp=443 --hostlist=/data/zapret/hostlist_api.txt \
   --dpi-desync=fake,multidisorder --dpi-desync-split-pos=host+3 \
   --dpi-desync-fake-tls=@/data/zapret/fake/tls_google.bin --dpi-desync-ttl=5 \
+  --dpi-desync-fooling=badseq,md5sig \
   --new \
   --filter-tcp=443 --hostlist=/data/zapret/hostlist.txt \
   --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld \
   --dpi-desync-fake-tls=@/data/zapret/fake/tls_google.bin --dpi-desync-ttl=5 \
+  --dpi-desync-fooling=badseq,md5sig \
   --daemon --pidfile=/var/run/nfqws.pid
 ```
 
