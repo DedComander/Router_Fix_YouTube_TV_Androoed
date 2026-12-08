@@ -236,3 +236,123 @@ echo 0 > /sys/kernel/debug/ecm/front_end_ipv4_stop 2>/dev/null
   ```
   Если видно «отправлено много пакетов, в ответ 1 пакет 60 байт» — это заблокированный SNI.
 - **Проверить, что SNI виден и режется:** запустить с `--debug=1 ... >/tmp/nfq.log 2>&1`, смотреть `discovered hostname` / `sending ... part`.
+
+
+---
+
+## 12. Как это было выяснено на реальном роутере (диагноз + доказательства)
+
+**Симптомы.** Блокировка YouTube стабильная: 12/12 запросов без обхода падают, `www.google.com` = `200`.
+Тот же IP с SNI `www.google.com` → OK, с SNI `www.youtube.com` → таймаут ⇒ блокировка по **SNI (имени в ClientHello),
+не по IP**. **QUIC (UDP 443) к YouTube проходит.** ТВ (Cobalt, webOS) видит главную и превью, но без обхода видео
+не грузится; телефоны «сложнее», чем ТВ.
+
+**Платформа.** Xiaomi AX3000E, прошивка OpenWrt 18.06 «XiaoQiang», ARMv7, root по SSH (`root`, порт 22).
+Оффлоад — **Qualcomm NSS ECM** (`qca-nss-ecm`, `ecm_nss_ipv4`), рычаг `/sys/kernel/debug/ecm/front_end_ipv4_stop`
+(1 = offload остановлен). Постоянный SSH-патч в `/etc/crontabs/patches/ssh_patch.sh`, восстановление через cron.
+В busybox 1.25: нет `bash`, `flock`, `nohup`, `nslookup`, `tcpdump`, `mtr`, `killall`, `pidof`; `sleep` только целые;
+`killall`/`pidof` не работают; процессы убивать `ps w | awk '$5 ~ /nfq[w]s/ {print $1}'`. Роутер-сборка iptables
+имеет `mangle`, но **нет `filter POSTROUTING`**; `ip6tables` есть, но глобального IPv6 нет.
+
+**Что развенчано.**
+- `blockcheck.sh` не использовался: нет bash, `opkg` сломан, зеркало OpenWrt недоступно; проверка по **телу ответа**
+  (`youtube`), а не только по успешному TLS-хендшейку.
+- `uci set firewall.@defaults[0].flow_offloading/flow_offloading_hw=0` — в этой прошивке **не влияет**
+  (firewall генерится `firewall_cpp.sh` + `firewall.d/qca-nss-ecm`); аппаратный fast-path отключается через
+  `front_end_ipv4_stop`, а не `kmod-ecm` blacklist. Реальная причина «правила есть, пакеты мимо» — offload, а не DPI.
+- Исчезающее правило OUTPUT / `saw=0` — артефакты собственного cleanup и **отсутствия `--debug=1`**, не «сопротивление
+  среды». После мониторинга (ECM + правила + nfqws стабильны; `pgrep` + `mkdir`-lock уже закрывают гонку
+  крон-перезапуска каждые 5 минут) дополнительно защищаемся lock'ом.
+- **Локальные** тесты с самого роутера флапают (3–6 из 8); **транзитный** путь (LAN-клиенты, как ТВ/телефоны) —
+  5/5 и 10/10. Результаты локальных curl на роутере можно игнорировать.
+- **IPv6** не при чём: только link-local + ULA `fd00::`, глобального IPv6 нет; ТВ и телефоны в Wi-Fi, IPv4;
+  их трафик реально проходит через NFQUEUE (счётчики `mangle PREROUTING` растут).
+- Отдельные `rrN---…googlevideo.com` иногда недоступны **не из-за DPI/SNI**, а потому что конкретный GGC-IP мёртв
+  (не отвечает даже на ping); плеер обходит такие хосты. Отдельные `173.194.x`/`178.66.83.x` показывают транзиентные
+  падения. Conntrack-сигнатура блокировки: телефон отправил много пакетов, в ответ **1 пакет 60 байт** и обрыв.
+- **UDP fake-QUIC** (`--dpi-desync=fake` для UDP без fake-QUIC) **ломает видео**; QUIC к YouTube не блокируется,
+  его не надо десинкать. Не ставить UDP 443 в очередь.
+
+**Почему `midsld` не пробивает `youtubei`.** Для `www.youtube.com` SLD=`youtube`, `midsld` режет `www.you|tube.com`
+(рвёт `youtube`). Для `youtubei.googleapis.com` SLD=`googleapis`, `midsld` режет `youtubei.googl|eapis.com`,
+а `youtube` в начале SNI остаётся целым. DPI блокирует `youtubei` по ключевому слову `youtube`, но `www.googleapis.com`,
+`play.googleapis.com`, `www.google.com`, `www.gstatic.com` (без `youtube*`) проходят. `youtubei` = InnerTube API
+(лента/поиск/комментарии/воспроизведение); `youtube.googleapis.com`, `googleapis.com`, `gstatic.com`, `googleusercontent`
+также нужны. ТВ (Cobalt) за API ходит на `www.youtube.com`, поэтому ТВ при только `midsld` работает, а телефоны — нет.
+
+**Что сработало для `youtubei`.** Маркеры разреза nfqws v72:
+`method, host, endhost, sld, endsld, midsld, sniext`, `marker+N`, `marker-N`. Проверено `host+1/2/3/4`, `sniext`,
+`multidisorder`, `fake,multidisorder`, `fake-tls=tls_google.bin`, TTL, `fakedsplit`, `midsld`, `hostfakesplit`:
+- `--dpi-desync-split-pos=host+3` → `you|tubei.googleapis.com`, `fake,multidisorder`, `fake-tls`, `ttl=5` — **4/4**
+  (также `host+1`, `host+2`, `host+4`, `sniext`, `multidisorder` без fake — 4/4);
+- `midsld`, `midsld`+fake, `hostfakesplit` — 0/4; `host+N` для остальных доменов безвредно, но один общий профиль
+  не подходит: лишние разрезы ломают `www.youtube.com`.
+Поэтому **два профиля** через `--new`. Профиль для `*.googleapis.com` идёт **первым**, иначе `midsld` перехватит;
+`googleapis.com` не должен оставаться в общем hostlist. Hostlist-записи — домены/поддомены, не IP.
+
+**Fake + TTL + порядок.** `fake` шлёт поддельный (разрешённый SNI) ClientHello `tls_google.bin`; `multidisorder`
+шлёт реальный ClientHello кусками вне порядка. Fake-пакет должен **дойти до DPI, но затухнуть до сервера** —
+именно поэтому `--dpi-desync-ttl`. Топология ~6 хопов; рабочий диапазон TTL fake ≈ 4–6; выбран `ttl=5`.
+На другой сети сканировать TTL 3–8 или добавлять `--dpi-desync-fooling=md5sig,badseq`.
+Порядок в логе `sending fake[1] → sending original ttl… → packet: id=… drop` — **норма**: оригинал переотправляется
+raw-сокетом, копия из очереди дропается. `split-pos=1,midsld` + `fake,multidisorder` + `fake-tls` + `ttl=5`
+(плюс второй профиль `host+3`) — рабочий итог; `discovered hostname` / `sending …` в `--debug=1`
+подтверждают, что SNI виден и режется.
+
+**Домены.** ТВ: `www.youtube.com`, `youtube.com`, `youtu.be`, `googlevideo.com`, `i.ytimg.com`, `yt3.ggpht.com`,
+`yt4.ggpht.com`, `googleusercontent.com`, `gvt1.com`. Мобильное приложение: `youtubei.googleapis.com`,
+`youtube.googleapis.com`, `googleapis.com`. `gstatic.com`, `youtube-nocookie.com` — безвредно; `youtube-nocookie.com`
+чаще для embed-плееров, нативное приложение ТВ его не требует; в этой сети гарантированно не подтверждался,
+но в списке не мешает.
+
+---
+
+## 13. Фактическая рабочая конфигурация на этом роутере (Xiaomi AX3000E)
+
+```
+Роутер        192.168.31.1
+Прошивка      OpenWrt 18.06 XiaoQiang, busybox 1.25.1, ARMv7
+SSH           root, порт 22
+Zapret        /data/zapret/nfqws   (Zapret v72.13, сборка linux-arm)
+Хостлисты     /data/zapret/hostlist.txt   /data/zapret/hostlist_api.txt
+Fake          /data/zapret/fake/tls_google.bin   (fake TLS ClientHello, SNI www.google.com)
+Скрипт        /data/zapret/start.sh   (идемпотентный, race-safe; бэкапы start.sh.bak*)
+Крон          @reboot /data/zapret/start.sh
+              */5 * * * * /data/zapret/start.sh
+Firewall      mangle PREROUTING + mangle OUTPUT, tcp dport 443 → NFQUEUE num 200 bypass
+              UDP 443 НЕ в очереди. Плюс firewall-include `zapret_nfqws`; cron восстанавливает правила.
+Offload       echo 1 > /sys/kernel/debug/ecm/front_end_ipv4_stop
+```
+
+Перезапуск демона:
+```sh
+for p in $(ps w | awk '$5 ~ /nfq[w]s/ {print $1}'); do kill -9 $p; done
+sleep 2
+/data/zapret/start.sh
+```
+
+Команда запуска (два профиля, TCP only, qnum 200):
+```sh
+/data/zapret/nfqws --qnum=200 \
+  --filter-tcp=443 --hostlist=/data/zapret/hostlist_api.txt \
+  --dpi-desync=fake,multidisorder --dpi-desync-split-pos=host+3 \
+  --dpi-desync-fake-tls=@/data/zapret/fake/tls_google.bin --dpi-desync-ttl=5 \
+  --new \
+  --filter-tcp=443 --hostlist=/data/zapret/hostlist.txt \
+  --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld \
+  --dpi-desync-fake-tls=@/data/zapret/fake/tls_google.bin --dpi-desync-ttl=5 \
+  --daemon --pidfile=/var/run/nfqws.pid
+```
+
+---
+
+## 14. Что этот метод НЕ делает (границы)
+
+- Пробивает **SNI-фильтрацию** по перечисленным доменам. Если провайдер режет **IP-диапазоны** Google/YouTube целиком,
+  ломает QUIC, перехватывает DNS/DoH, или блокирует по IP+SNI соответствию — метод не сработает без другого
+  транспорта (VPN и т.п.).
+- Не убирает **рекламу внутри YouTube**; цель — восстановить доступ, а не ad-free.
+- Слежка/реклама **LG/смарт-ТВ** отдельно блокируется на самом ТВ (например, `/etc/hosts` для `lgsmartad`,
+  `ngfts.lge.com`, `rdvs`, `snu/su.lge.com`; остановлены `admanager`, `nlpmanager`; `homePromotion=off`, `adCookie=off`,
+  `personalRecommend=off`; init.d-хук `50-block-lg-spy`) и не зависит от этого роутер-обхода.
+- Только **домены YouTube** в hostlist; остальной трафик не затрагивается. IPv4; требуется root и iptables/nftables.
