@@ -117,6 +117,16 @@ PID=/var/run/nfqws.pid
 FAKE=/opt/zapret/fake/tls_google.bin
 ECM=/sys/kernel/debug/ecm/front_end_ipv4_stop
 LOCK=/var/run/zapret_start.lock
+CUR=/opt/zapret/strategy.current
+
+# рабочий набор по умолчанию (если strategy.current нет/пуст)
+DEFAULT_ARGS="--filter-tcp=443 --hostlist=$LIST_API \
+--dpi-desync=fake,multidisorder --dpi-desync-split-pos=host+3 \
+--dpi-desync-fake-tls=@$FAKE --dpi-desync-ttl=5 --dpi-desync-fooling=badseq,md5sig \
+--new \
+--filter-tcp=443 --hostlist=$LIST \
+--dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld \
+--dpi-desync-fake-tls=@$FAKE --dpi-desync-ttl=5 --dpi-desync-fooling=badseq,md5sig"
 
 # защита от гонки (mkdir атомарен; устаревший lock снимается по PID)
 if ! mkdir "$LOCK" 2>/dev/null; then
@@ -130,19 +140,20 @@ trap 'rm -rf "$LOCK" 2>/dev/null' EXIT INT TERM
 # 1) выключить fast-path/ECM
 [ -w "$ECM" ] && echo 1 > "$ECM"
 
+# 1b) держать ECM выключенным: на Xiaomi он периодически включается обратно,
+#     и тогда nfqws перестаёт видеть ClientHello (см. раздел 15)
+if ! pgrep -f "ecm_keep.sh loop" >/dev/null 2>&1; then
+  /opt/zapret/ecm_keep.sh loop </dev/null >/dev/null 2>&1 &
+fi
+
 # 2) nfqws — TCP 443, два профиля. API-профиль ПЕРВЫМ (host+3 рвёт "youtube").
+#    Набор аргументов берётся из strategy.current (его пишет watchdog, раздел 15);
+#    если файла нет — используется DEFAULT_ARGS выше.
 if ! pgrep -f "$BIN --qnum=200" >/dev/null 2>&1; then
-  "$BIN" --qnum=200 \
-      --filter-tcp=443 --hostlist="$LIST_API" \
-      --dpi-desync=fake,multidisorder --dpi-desync-split-pos=host+3 \
-      --dpi-desync-fake-tls=@"$FAKE" --dpi-desync-ttl=5 \
-      --dpi-desync-fooling=badseq,md5sig \
-      --new \
-      --filter-tcp=443 --hostlist="$LIST" \
-      --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld \
-      --dpi-desync-fake-tls=@"$FAKE" --dpi-desync-ttl=5 \
-      --dpi-desync-fooling=badseq,md5sig \
-      --daemon --pidfile="$PID" >/dev/null 2>&1
+  ARGS=""
+  [ -s "$CUR" ] && ARGS=$(cat "$CUR" 2>/dev/null)
+  [ -z "$ARGS" ] && ARGS="$DEFAULT_ARGS"
+  "$BIN" --qnum=200 $ARGS --daemon --pidfile="$PID" >/dev/null 2>&1
 fi
 
 # 3) правила NFQUEUE
@@ -323,8 +334,15 @@ Zapret        /data/zapret/nfqws   (Zapret v72.13, сборка linux-arm)
 Хостлисты     /data/zapret/hostlist.txt   /data/zapret/hostlist_api.txt
 Fake          /data/zapret/fake/tls_google.bin   (fake TLS ClientHello, SNI www.google.com)
 Скрипт        /data/zapret/start.sh   (идемпотентный, race-safe; бэкапы start.sh.bak*)
+Стратегии     /data/zapret/strategies.txt    (кандидаты desync, по одному в строке)
+Активная      /data/zapret/strategy.current  (её пишет watchdog; читает start.sh)
+Watchdog      /data/zapret/watchdog.sh       (cron */2: ECM + канарейки + перебор)
+Страж ECM     /data/zapret/ecm_keep.sh       (cron */1 + loop каждые 5 с из start.sh)
+Лог           /data/zapret/watchdog.log
 Крон          @reboot /data/zapret/start.sh
               */5 * * * * /data/zapret/start.sh
+              * * * * *   /data/zapret/ecm_keep.sh
+              */2 * * * * /data/zapret/watchdog.sh
 Firewall      mangle PREROUTING + mangle OUTPUT, tcp dport 443 → NFQUEUE num 200 bypass
               UDP 443 НЕ в очереди. Плюс firewall-include `zapret_nfqws`; cron восстанавливает правила.
 Offload       echo 1 > /sys/kernel/debug/ecm/front_end_ipv4_stop
@@ -364,3 +382,112 @@ sleep 2
   `ngfts.lge.com`, `rdvs`, `snu/su.lge.com`; остановлены `admanager`, `nlpmanager`; `homePromotion=off`, `adCookie=off`,
   `personalRecommend=off`; init.d-хук `50-block-lg-spy`) и не зависит от этого роутер-обхода.
 - Только **домены YouTube** в hostlist; остальной трафик не затрагивается. IPv4; требуется root и iptables/nftables.
+
+---
+
+## 15. Автоматизация: watchdog (автоперебор стратегий) + страж ECM
+
+### 15.1 Зачем это нужно
+
+Десинк — это гонка с DPI. Со временем фильтр ужесточается, и рабочая связка перестаёт пробивать. На этом роутере так
+уже случалось: `fake,multidisorder` + `ttl=5` давал 0/4 на всех доменах, пока не добавили `fooling=badseq,md5sig`.
+Вручную перебирать `ttl`/`fooling`/`split-pos` каждый раз, когда «опять подтормаживает», неудобно.
+
+Кроме того, на Xiaomi AX3000E найден второй, более частый виновник: **ECM fast-path периодически включается обратно**
+(`/sys/kernel/debug/ecm/front_end_ipv4_stop` становится `0`). Пока он включён, forwarded ClientHello обходит NFQUEUE,
+nfqws его не видит — и YouTube перестаёт нормально грузиться у всех клиентов. Проверено на реальном транзите:
+при `ecm=0` — 0–1 успех из 5 на всех доменах, сразу после `echo 1` — 5/5.
+
+Поэтому автоматика делает две вещи:
+
+1. **постоянно держит ECM выключенным** (цикл каждые 5 секунд + cron каждую минуту);
+2. **если прохождение всё равно плохое — перебирает стратегии** и оставляет рабочую, без ручного вмешательства.
+
+### 15.2 Файлы
+
+| Файл | Назначение |
+|---|---|
+| `/data/zapret/strategies.txt` | Список кандидатов. Одна строка = полный набор аргументов `nfqws` (без `--qnum` и `--daemon`), оба профиля через `--new`. Порядок строк = приоритет. |
+| `/data/zapret/strategy.current` | Активная стратегия (её читает `start.sh`). Удалить файл → вернуться к встроенному рабочему дефолту. |
+| `/data/zapret/watchdog.sh` | Проверка здоровья + автоперебор. Запуск по cron `*/2`. |
+| `/data/zapret/ecm_keep.sh` | Страж ECM. `ecm_keep.sh loop` — вечный цикл с шагом 5 с; без аргумента — одна проверка (cron `*/1`). |
+| `/data/zapret/watchdog.log` | Журнал. Ротация: при 300 строках остаются последние 150. |
+| `/data/zapret/watchdog.last` | Время последнего неудачного перебора (backoff 15 минут). |
+| `/data/zapret/watchdog.state` | Номер последней удачной стратегии (для журнала). |
+
+### 15.3 Как работает watchdog
+
+1. **ECM.** Если `front_end_ipv4_stop != 1` — пишет `1` и запоминает время. В течение 3 минут после этого пассивный
+   сигнал игнорируется: старые «зависшие» SYN ещё висят в conntrack и иначе вызвали бы ложный перебор.
+2. **Живость nfqws.** Если процесса нет — запускает `start.sh`.
+3. **Активные канарейки** — `curl -4` (только IPv4: в этой сети есть ULA `fd00::/8`, но нет глобального IPv6,
+   поэтому `-6` всегда даёт таймаут):
+   - `youtubei.googleapis.com` — API-профиль (`host+3`), 6 проб, здорово при ≥ 5;
+   - `manifest.googlevideo.com` — основной профиль (`1,midsld`), 4 пробы, здорово при ≥ 3.
+
+   Почему не `www.youtube.com`: **с самого роутера** (цепочка OUTPUT) он даёт 0/5 даже при полностью рабочем
+   транзите — это локальная особенность, а не блокировка. `manifest.googlevideo.com`, `youtube.com`, `m.youtube.com`,
+   `redirector.googlevideo.com` с роутера стабильно 5/5, и при этом именно `manifest` без десинка падает (0/4),
+   то есть он реально чувствителен к DPI. `youtubei` без десинка может проходить — поэтому основной профиль
+   проверяется отдельной канарейкой.
+4. **Пассивный сигнал.** Число «зависших» (`SYN_SENT`) соединений из LAN к диапазонам Google. Если API-канарейка
+   просела (4–5 из 6) и таких SYN ≥ 6 — считаем деградацией.
+5. **Второй раунд** перед действием — защита от случайной флаки (одного плохого окна).
+6. **Перебор.** Применяет кандидатов по порядку (сначала idx 0 — эталон), после каждого перезапускает nfqws и меряет
+   канарейки. Первая стратегия с `api ≥ 5/6` и `main ≥ 2/3` фиксируется в `strategy.current`.
+7. **Если ничего не подошло** — возвращает прежнюю стратегию, пишет время в `watchdog.last` и 15 минут не перебирает,
+   чтобы не рвать соединения каждые 2 минуты.
+
+Watchdog **не трогает QUIC/UDP** и не меняет hostlist'ы — только параметры desync.
+
+### 15.4 Установка (этот роутер)
+
+Файлы уже разложены в `/data/zapret`. Остаётся cron:
+
+```sh
+echo '* * * * * /data/zapret/ecm_keep.sh >/dev/null 2>&1' >> /etc/crontabs/root
+echo '*/2 * * * * /data/zapret/watchdog.sh >/dev/null 2>&1' >> /etc/crontabs/root
+/etc/init.d/cron restart
+```
+
+`start.sh` при каждом запуске (в том числе `@reboot`) поднимает `ecm_keep.sh loop`, если его ещё нет, — поэтому ECM
+контролируется каждые 5 секунд, а cron раз в минуту страхует, если цикл почему-то умер.
+
+### 15.5 Проверка
+
+```sh
+tail -20 /data/zapret/watchdog.log
+```
+
+Здоровый вид:
+
+```
+2026-12-09 15:29:22 probe api=6/6 main=4/4 stuck=0 idx=0 ecm=1
+```
+
+При смене стратегии в логе будет `START SWEEP ...`, строки `try idx=N -> api=.../6 main=.../3` и `SWITCHED to idx=N`.
+Если сработал страж ECM — `ECM was '0' -> forced to 1`.
+
+### 15.6 Как добавить свою стратегию
+
+Дописать строку в `strategies.txt` (полный набор аргументов, оба профиля через `--new`). Watchdog попробует её при
+следующем переборе. Порядок строк = приоритет; idx 0 — эталон.
+
+### 15.7 Как отключить автоматику (обратимо)
+
+```sh
+sed -i '/zapret\/watchdog.sh/d;/zapret\/ecm_keep.sh/d' /etc/crontabs/root
+/etc/init.d/cron restart
+kill $(pgrep -f 'ecm_keep.sh loop') 2>/dev/null
+rm -f /data/zapret/strategy.current   # вернуться к дефолту из start.sh
+/data/zapret/start.sh
+```
+
+### 15.8 Ограничения
+
+- Перебор занимает до нескольких минут: каждый кандидат — это рестарт nfqws и пробы. Во время перебора активные
+  соединения рвутся. Это плата за автоматическое восстановление; в здоровом состоянии watchdog только читает пробы.
+- Локальные пробы с роутера не полностью эквивалентны транзиту. Поэтому сигналов два (API + `manifest`), а транзит
+  стоит периодически проверять с клиента.
+- Если провайдер начнёт резать IP-диапазоны Google целиком или сломает QUIC, перебор стратегий не поможет — это
+  граница метода (раздел 14).
