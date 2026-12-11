@@ -122,11 +122,11 @@ CUR=/opt/zapret/strategy.current
 # рабочий набор по умолчанию (если strategy.current нет/пуст)
 DEFAULT_ARGS="--filter-tcp=443 --hostlist=$LIST_API \
 --dpi-desync=fake,multidisorder --dpi-desync-split-pos=host+3 \
---dpi-desync-fake-tls=@$FAKE --dpi-desync-ttl=5 --dpi-desync-fooling=badseq,md5sig \
+--dpi-desync-fake-tls=@$FAKE --dpi-desync-ttl=5 --dpi-desync-fooling=md5sig \
 --new \
 --filter-tcp=443 --hostlist=$LIST \
 --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld \
---dpi-desync-fake-tls=@$FAKE --dpi-desync-ttl=5 --dpi-desync-fooling=badseq,md5sig"
+--dpi-desync-fake-tls=@$FAKE --dpi-desync-ttl=5 --dpi-desync-fooling=md5sig"
 
 # защита от гонки (mkdir атомарен; устаревший lock снимается по PID)
 if ! mkdir "$LOCK" 2>/dev/null; then
@@ -195,9 +195,21 @@ curl -sk -o /dev/null -w '%{http_code}\n' --max-time 8 https://youtubei.googleap
 
 ## 8. Автозапуск (cron)
 
+Минимум (только запуск nfqws):
+
 ```sh
 echo '@reboot /opt/zapret/start.sh' >> /etc/crontabs/root
 echo '*/5 * * * * /opt/zapret/start.sh' >> /etc/crontabs/root
+/etc/init.d/cron restart
+```
+
+Полный набор с автоматикой (watchdog + страж ECM, раздел 15) — четыре строки:
+
+```sh
+echo '@reboot /data/zapret/start.sh' >> /etc/crontabs/root
+echo '*/5 * * * * /data/zapret/start.sh' >> /etc/crontabs/root
+echo '* * * * * /data/zapret/ecm_keep.sh >/dev/null 2>&1' >> /etc/crontabs/root
+echo '*/2 * * * * /data/zapret/watchdog.sh >/dev/null 2>&1' >> /etc/crontabs/root
 /etc/init.d/cron restart
 ```
 
@@ -215,7 +227,9 @@ echo '*/5 * * * * /opt/zapret/start.sh' >> /etc/crontabs/root
   ```
 - **MediaTek/Broadcom:** пункт про `front_end_ipv4_stop` пропускаем, хватает `flow_offloading=0`.
 - **busybox:** нет `bash`, `flock`, `nohup`; `sleep` целочисленный — скрипт под ash.
-- **Другой DPI/регион:** если `ttl=5` не работает — подбирайте `--dpi-desync-ttl` (3–8) или добавьте `--dpi-desync-fooling=md5sig,badseq`.
+- **Другой DPI/регион:** если `ttl=5` не работает — подбирайте `--dpi-desync-ttl` (3–8) и `--dpi-desync-fooling`
+  (`md5sig`, `badsum`, `hopbyhop`). Начинать с `md5sig` **без** `badseq`: `badseq` может ломать короткий путь к
+  кэшу провайдера (раздел 15.9).
 - **Нет `host`/`midsld` в вашей версии nfqws:** проверьте `nfqws --help` (маркеры `method,host,endhost,sld,endsld,midsld,sniext`).
 
 ---
@@ -310,8 +324,11 @@ echo 0 > /sys/kernel/debug/ecm/front_end_ipv4_stop 2>/dev/null
 и один только `fake,multidisorder` перестал пробивать (0/4 на всех доменах). Решение —
 `--dpi-desync-fooling=badseq,md5sig`: подмена sequence-номера (badseq) + подпись MD5 SYN (md5sig) ломают
 state-таблицу DPI, и соединение снова проходит стабильно (4/4). `ts` добавлять не обязательно.
+**Но `badseq` оказался вреден (раздел 15.9):** видео-сегменты отдаёт кэш провайдера в ~6 хопах от вас, и на таком
+коротком пути фейк с `badseq` долетает до кэша и ломает рукопожатие — иконки/API работают, видео нет.
 Итоговая связка: `fake,multidisorder` + `split-pos=1,midsld`/`host+3` + `fake-tls` + `ttl=5` +
-`fooling=badseq,md5sig`. На другой сети, если fooling не помог, сканировать TTL 3–8.
+`fooling=md5sig`. `badseq` не добавлять; если `md5sig` не хватает — пробовать `badsum` или `hopbyhop`.
+На другой сети сканировать TTL 3–8 и варианты fooling (`md5sig`, `badsum`, `hopbyhop`).
 Порядок в логе `sending fake[1] → sending original ttl… → packet: id=… drop` — **норма**: оригинал переотправляется
 raw-сокетом, копия из очереди дропается; `discovered hostname` / `sending …` в `--debug=1`
 подтверждают, что SNI виден и режется.
@@ -362,12 +379,12 @@ sleep 2
   --filter-tcp=443 --hostlist=/data/zapret/hostlist_api.txt \
   --dpi-desync=fake,multidisorder --dpi-desync-split-pos=host+3 \
   --dpi-desync-fake-tls=@/data/zapret/fake/tls_google.bin --dpi-desync-ttl=5 \
-  --dpi-desync-fooling=badseq,md5sig \
+  --dpi-desync-fooling=md5sig \
   --new \
   --filter-tcp=443 --hostlist=/data/zapret/hostlist.txt \
   --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld \
   --dpi-desync-fake-tls=@/data/zapret/fake/tls_google.bin --dpi-desync-ttl=5 \
-  --dpi-desync-fooling=badseq,md5sig \
+  --dpi-desync-fooling=md5sig \
   --daemon --pidfile=/var/run/nfqws.pid
 ```
 
@@ -391,13 +408,15 @@ sleep 2
 ### 15.1 Зачем это нужно
 
 Десинк — это гонка с DPI. Со временем фильтр ужесточается, и рабочая связка перестаёт пробивать. На этом роутере так
-уже случалось: `fake,multidisorder` + `ttl=5` давал 0/4 на всех доменах, пока не добавили `fooling=badseq,md5sig`.
+уже случалось: `fake,multidisorder` + `ttl=5` давал 0/4 на всех доменах, пока не добавили `fooling=md5sig`
+(подробности, почему именно `md5sig`, а не `badseq` — в 15.9).
 Вручную перебирать `ttl`/`fooling`/`split-pos` каждый раз, когда «опять подтормаживает», неудобно.
 
 Кроме того, на Xiaomi AX3000E найден второй, более частый виновник: **ECM fast-path периодически включается обратно**
 (`/sys/kernel/debug/ecm/front_end_ipv4_stop` становится `0`). Пока он включён, forwarded ClientHello обходит NFQUEUE,
 nfqws его не видит — и YouTube перестаёт нормально грузиться у всех клиентов. Проверено на реальном транзите:
-при `ecm=0` — 0–1 успех из 5 на всех доменах, сразу после `echo 1` — 5/5.
+при `ecm=0` — 0–1 успех из 5 на всех доменах, сразу после `echo 1` — 5/5. На практике за двое суток страж поймал
+**56 сбросов** (примерно раз в 40 минут) — то есть цикл каждые 5 секунд действительно нужен, а не «на всякий случай».
 
 Поэтому автоматика делает две вещи:
 
