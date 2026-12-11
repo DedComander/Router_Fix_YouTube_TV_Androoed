@@ -37,6 +37,18 @@ cat /sys/kernel/debug/ecm/front_end_ipv4_stop 2>/dev/null
 - Не использовать `blockcheck.sh`.
 - Проверять доступность по факту прохождения TLS/HTTP, а не по ping.
 
+### Требования к железу (проверь до начала)
+
+- Нужен **root** и рабочие `iptables`/`nftables`: OpenWrt/LEDE, Keenetic + Entware, Asus + Entware/Merlin, GL.iNet,
+  другие роутеры с открытой прошивкой.
+- **Стоковые прошивки TP-Link / Asus / MikroTik RouterOS не подходят:** нет root/SSH и своей сборки `nfqws`.
+  (Для TP-Link Archer AX53 v1 есть только экспериментальный, неофициальный порт OpenWrt — см. отдельный разбор.)
+- Бинарник `nfqws` зависит от CPU: `linux-arm` (ARMv7), `linux-arm64` (aarch64), `linux-mips`/`linux-mipsel`.
+- Аппаратное ускорение (ECM/NSS/flow offloading) может обходить netfilter — его нужно выключать, иначе `nfqws`
+  не видит ClientHello.
+- Если роутер не поддерживается — оставь его как Wi-Fi/AP, а обход подними на отдельном устройстве
+  (OpenWrt-роутер, мини-ПК, Raspberry Pi) и направь на него трафик ТВ/телефонов.
+
 ## 2. Что известно из практики (не переоткрывать заново)
 
 - Два профиля nfqws через `--new`: сначала `*.googleapis.com` со `split-pos=host+3` (иначе `midsld` перехватит
